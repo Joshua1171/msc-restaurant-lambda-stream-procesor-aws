@@ -1,0 +1,174 @@
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-strict.dtd"><html xmlns="http://www.w3.org/1999/xhtml" lang="es"><head><meta http-equiv="Content-Type" content="text/html;charset=UTF-8"/><link rel="stylesheet" href="../jacoco-resources/report.css" type="text/css"/><link rel="shortcut icon" href="../jacoco-resources/report.gif" type="image/gif"/><title>DynamoStreamToS3Handler.java</title><link rel="stylesheet" href="../jacoco-resources/prettify.css" type="text/css"/><script type="text/javascript" src="../jacoco-resources/prettify.js"></script></head><body onload="window['PR_TAB_WIDTH']=4;prettyPrint()"><div class="breadcrumb" id="breadcrumb"><span class="info"><a href="../jacoco-sessions.html" class="el_session">Sessions</a></span><a href="../index.html" class="el_report">Lambda Stream Processor</a> &gt; <a href="index.source.html" class="el_package">com.restaurant.lambda</a> &gt; <span class="el_source">DynamoStreamToS3Handler.java</span></div><h1>DynamoStreamToS3Handler.java</h1><pre class="source lang-java linenums">package com.restaurant.lambda;
+
+import com.amazonaws.services.lambda.runtime.Context;
+import com.amazonaws.services.lambda.runtime.RequestHandler;
+import com.amazonaws.services.lambda.runtime.events.DynamodbEvent;
+import com.amazonaws.services.lambda.runtime.events.models.dynamodb.AttributeValue;
+import com.amazonaws.services.lambda.runtime.events.models.dynamodb.StreamRecord;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.PutObjectRequest;
+
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
+
+/**
+ * Lambda que procesa eventos de DynamoDB Streams y los archiva en S3 para analitica.
+ *
+ * &lt;p&gt;Trigger: DynamoDB Streams de la tabla {@code restaurant-reservations}
+ * con {@code StreamViewType=NEW_AND_OLD_IMAGES}, batch size 100, retry 3.&lt;/p&gt;
+ *
+ * &lt;p&gt;Destino: bucket {@code restaurant-data-lake-218852528992}, particionado
+ * por fecha: {@code /reservations/year=YYYY/month=MM/day=DD/*.json}.&lt;/p&gt;
+ *
+ * &lt;p&gt;Formato: NDJSON (un objeto JSON por archivo) consumible con Athena + Glue Crawler.&lt;/p&gt;
+ *
+ * &lt;p&gt;Runtime: Java 21 Corretto. Memory: 512 MB. Timeout: 30s.
+ * IAM Role: {@code restaurant-lambda-role}.&lt;/p&gt;
+ *
+ * @author Joshua
+ * @since 1.0.0
+ */
+public class DynamoStreamToS3Handler implements RequestHandler&lt;DynamodbEvent, String&gt; {
+
+<span class="fc" id="L41">    private static final Logger LOGGER = LoggerFactory.getLogger(DynamoStreamToS3Handler.class);</span>
+<span class="fc" id="L42">    private static final DateTimeFormatter DATE_PARTITION_FORMATTER = DateTimeFormatter.ofPattern(&quot;yyyy/MM/dd&quot;);</span>
+    private static final String S3_PREFIX = &quot;reservations&quot;;
+    private static final String CONTENT_TYPE_JSON = &quot;application/json&quot;;
+
+    private final S3Client s3Client;
+    private final ObjectMapper objectMapper;
+    private final String dataLakeBucket;
+
+    /**
+     * Constructor por defecto invocado por Lambda runtime.
+     */
+    public DynamoStreamToS3Handler() {
+<span class="nc" id="L54">        this(buildDefaultS3Client(),</span>
+                new ObjectMapper(),
+<span class="nc" id="L56">                System.getenv().getOrDefault(&quot;S3_DATA_LAKE_BUCKET&quot;, &quot;restaurant-data-lake-218852528992&quot;));</span>
+<span class="nc" id="L57">    }</span>
+
+    /**
+     * Constructor visible para tests.
+     *
+     * @param s3Client       cliente S3 (puede ser mock).
+     * @param objectMapper   serializador.
+     * @param dataLakeBucket bucket destino.
+     */
+<span class="fc" id="L66">    DynamoStreamToS3Handler(final S3Client s3Client, final ObjectMapper objectMapper, final String dataLakeBucket) {</span>
+<span class="fc" id="L67">        this.s3Client = s3Client;</span>
+<span class="fc" id="L68">        this.objectMapper = objectMapper;</span>
+<span class="fc" id="L69">        this.dataLakeBucket = dataLakeBucket;</span>
+<span class="fc" id="L70">    }</span>
+
+    private static S3Client buildDefaultS3Client() {
+<span class="nc" id="L73">        final String regionEnv = System.getenv().getOrDefault(&quot;AWS_REGION&quot;, &quot;us-east-1&quot;);</span>
+<span class="nc" id="L74">        return S3Client.builder().region(Region.of(regionEnv)).build();</span>
+    }
+
+    /**
+     * Punto de entrada de Lambda.
+     *
+     * @param dynamoStreamEvent batch de eventos de DynamoDB Streams.
+     * @param lambdaContext     contexto de la invocacion.
+     * @return resumen &quot;OK. processed=N errors=M&quot;.
+     */
+    @Override
+    public String handleRequest(final DynamodbEvent dynamoStreamEvent, final Context lambdaContext) {
+<span class="fc" id="L86">        final int totalRecords = dynamoStreamEvent.getRecords().size();</span>
+<span class="fc" id="L87">        LOGGER.info(&quot;Lambda invocada. records={}, requestId={}&quot;,</span>
+<span class="pc bpc" id="L88" title="1 of 2 branches missed.">                totalRecords, lambdaContext != null ? lambdaContext.getAwsRequestId() : &quot;n/a&quot;);</span>
+
+<span class="fc" id="L90">        int successCount = 0;</span>
+<span class="fc" id="L91">        int errorCount = 0;</span>
+
+<span class="fc bfc" id="L93" title="All 2 branches covered.">        for (final DynamodbEvent.DynamodbStreamRecord streamRecord : dynamoStreamEvent.getRecords()) {</span>
+            try {
+<span class="fc" id="L95">                processSingleRecord(streamRecord);</span>
+<span class="fc" id="L96">                successCount++;</span>
+<span class="fc" id="L97">            } catch (final Exception processException) {</span>
+<span class="fc" id="L98">                LOGGER.error(&quot;Error procesando registro. eventId={}&quot;,</span>
+<span class="fc" id="L99">                        streamRecord.getEventID(), processException);</span>
+<span class="fc" id="L100">                errorCount++;</span>
+<span class="fc" id="L101">            }</span>
+<span class="fc" id="L102">        }</span>
+
+<span class="fc" id="L104">        LOGGER.info(&quot;Procesamiento completo. exitos={}, errores={}&quot;, successCount, errorCount);</span>
+<span class="fc" id="L105">        return &quot;OK. processed=%d errors=%d&quot;.formatted(successCount, errorCount);</span>
+    }
+
+    private void processSingleRecord(final DynamodbEvent.DynamodbStreamRecord streamRecord) throws Exception {
+<span class="fc" id="L109">        final String eventName = streamRecord.getEventName();</span>
+<span class="fc" id="L110">        final StreamRecord dynamoRecord = streamRecord.getDynamodb();</span>
+
+<span class="fc" id="L112">        final Map&lt;String, Object&gt; eventDocument = new HashMap&lt;&gt;();</span>
+<span class="fc" id="L113">        eventDocument.put(&quot;event_name&quot;, eventName);</span>
+<span class="fc" id="L114">        eventDocument.put(&quot;event_id&quot;, streamRecord.getEventID());</span>
+<span class="fc" id="L115">        eventDocument.put(&quot;aws_region&quot;, streamRecord.getAwsRegion());</span>
+<span class="fc" id="L116">        eventDocument.put(&quot;approximate_creation_datetime&quot;,</span>
+<span class="pc bpc" id="L117" title="1 of 2 branches missed.">                dynamoRecord.getApproximateCreationDateTime() != null</span>
+<span class="nc" id="L118">                        ? dynamoRecord.getApproximateCreationDateTime().toString()</span>
+<span class="fc" id="L119">                        : null);</span>
+
+<span class="pc bpc" id="L121" title="1 of 2 branches missed.">        if (dynamoRecord.getNewImage() != null) {</span>
+<span class="fc" id="L122">            eventDocument.put(&quot;new_image&quot;, flattenAttributes(dynamoRecord.getNewImage()));</span>
+        }
+<span class="pc bpc" id="L124" title="1 of 2 branches missed.">        if (dynamoRecord.getOldImage() != null) {</span>
+<span class="nc" id="L125">            eventDocument.put(&quot;old_image&quot;, flattenAttributes(dynamoRecord.getOldImage()));</span>
+        }
+
+<span class="fc" id="L128">        final String jsonLine = objectMapper.writeValueAsString(eventDocument);</span>
+<span class="fc" id="L129">        writeToS3(jsonLine);</span>
+<span class="fc" id="L130">    }</span>
+
+    /**
+     * Aplana {@link AttributeValue} a tipos Java primitivos.
+     *
+     * &lt;p&gt;Solo cubre los tipos en uso: S, N, BOOL, NULL. Anadir mas tipos
+     * (B, SS, NS, M, L) cuando el esquema los necesite.&lt;/p&gt;
+     *
+     * @param attributes mapa nombre -&amp;gt; AttributeValue.
+     * @return mapa con valores Java planos.
+     */
+    Map&lt;String, Object&gt; flattenAttributes(final Map&lt;String, AttributeValue&gt; attributes) {
+<span class="fc" id="L142">        final Map&lt;String, Object&gt; flattened = new HashMap&lt;&gt;();</span>
+<span class="fc bfc" id="L143" title="All 2 branches covered.">        for (final Map.Entry&lt;String, AttributeValue&gt; entry : attributes.entrySet()) {</span>
+<span class="fc" id="L144">            final AttributeValue attributeValue = entry.getValue();</span>
+<span class="fc bfc" id="L145" title="All 2 branches covered.">            if (attributeValue.getS() != null) {</span>
+<span class="fc" id="L146">                flattened.put(entry.getKey(), attributeValue.getS());</span>
+<span class="fc bfc" id="L147" title="All 2 branches covered.">            } else if (attributeValue.getN() != null) {</span>
+<span class="fc" id="L148">                flattened.put(entry.getKey(), attributeValue.getN());</span>
+<span class="pc bpc" id="L149" title="1 of 2 branches missed.">            } else if (attributeValue.getBOOL() != null) {</span>
+<span class="fc" id="L150">                flattened.put(entry.getKey(), attributeValue.getBOOL());</span>
+<span class="nc bnc" id="L151" title="All 4 branches missed.">            } else if (attributeValue.getNULL() != null &amp;&amp; attributeValue.getNULL()) {</span>
+<span class="nc" id="L152">                flattened.put(entry.getKey(), null);</span>
+            } else {
+<span class="nc" id="L154">                flattened.put(entry.getKey(), attributeValue.toString());</span>
+            }
+<span class="fc" id="L156">        }</span>
+<span class="fc" id="L157">        return flattened;</span>
+    }
+
+    private void writeToS3(final String jsonLine) {
+<span class="fc" id="L161">        final String datePartition = LocalDate.now().format(DATE_PARTITION_FORMATTER);</span>
+<span class="fc" id="L162">        final String s3ObjectKey = &quot;%s/%s/%s.json&quot;.formatted(S3_PREFIX, datePartition, UUID.randomUUID());</span>
+
+<span class="fc" id="L164">        final PutObjectRequest putObjectRequest = PutObjectRequest.builder()</span>
+<span class="fc" id="L165">                .bucket(dataLakeBucket)</span>
+<span class="fc" id="L166">                .key(s3ObjectKey)</span>
+<span class="fc" id="L167">                .contentType(CONTENT_TYPE_JSON)</span>
+<span class="fc" id="L168">                .build();</span>
+
+<span class="fc" id="L170">        s3Client.putObject(putObjectRequest, RequestBody.fromString(jsonLine));</span>
+<span class="fc" id="L171">        LOGGER.debug(&quot;Escrito en S3. bucket={}, key={}&quot;, dataLakeBucket, s3ObjectKey);</span>
+<span class="fc" id="L172">    }</span>
+}
+</pre><div class="footer"><span class="right">Created with <a href="http://www.jacoco.org/jacoco">JaCoCo</a> 0.8.13.202504020838</span></div></body></html>
